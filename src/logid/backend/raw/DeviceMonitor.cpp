@@ -23,6 +23,7 @@
 #include <backend/Error.h>
 #include <util/task.h>
 #include <util/log.h>
+#include <algorithm>
 #include <system_error>
 
 extern "C"
@@ -153,7 +154,37 @@ void DeviceMonitor::enumerate() {
     udev_enumerate_unref(udev_enum);
 }
 
-void DeviceMonitor::_addHandler(const std::string& device, int tries) {
+void DeviceMonitor::_addHandler(const std::string& device) {
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> lock(_pending_lock);
+        generation = ++_next_generation;
+        _pending[device] = generation;
+    }
+    _tryAdd(device, generation, 0);
+}
+
+std::shared_ptr<std::mutex> DeviceMonitor::_nodeLock(const std::string& device) {
+    std::lock_guard<std::mutex> lock(_pending_lock);
+    auto& node_lock = _node_locks[device];
+    if (!node_lock)
+        node_lock = std::make_shared<std::mutex>();
+    return node_lock;
+}
+
+bool DeviceMonitor::_isCurrent(const std::string& device, uint64_t generation) {
+    std::lock_guard<std::mutex> lock(_pending_lock);
+    auto it = _pending.find(device);
+    return it != _pending.end() && it->second == generation;
+}
+
+void DeviceMonitor::_tryAdd(const std::string& device, uint64_t generation, int tries) {
+    auto node_lock = _nodeLock(device);
+    std::lock_guard<std::mutex> node_guard(*node_lock);
+
+    if (!_isCurrent(device, generation))
+        return;
+
     try {
         auto supported_reports = backend::hidpp::getSupportedReports(
                 RawDevice::getReportDescriptor(device));
@@ -162,25 +193,44 @@ void DeviceMonitor::_addHandler(const std::string& device, int tries) {
         else
             logPrintf(DEBUG, "Unsupported device %s ignored", device.c_str());
     } catch (backend::DeviceNotReady& e) {
-        if (tries == max_tries) {
-            logPrintf(WARN, "Failed to add device %s after %d tries. Treating as failure.",
-                      device.c_str(), max_tries);
-        } else {
-            /* Do exponential backoff for 2^tries * backoff ms. */
-            std::chrono::milliseconds wait((1 << tries) * ready_backoff);
+        /* Do exponential backoff for 2^tries * backoff ms, up to the maximum. */
+        std::chrono::milliseconds wait(std::min(
+                (1 << std::min(tries, 15)) * ready_backoff, max_ready_backoff));
+
+        if (tries + 1 == max_tries)
+            logPrintf(WARN, "Device %s not ready after %d tries, retrying every %ds "
+                            "until it is.", device.c_str(), max_tries, max_ready_backoff / 1000);
+        else
             logPrintf(DEBUG, "Failed to add device %s on try %d, backing off for %dms",
                       device.c_str(), tries + 1, wait.count());
-            run_task_after([self_weak = _self, device, tries]() {
-                if (auto self = self_weak.lock())
-                    self->_addHandler(device, tries + 1);
-            }, wait);
-        }
+
+        run_task_after([self_weak = _self, device, generation, tries]() {
+            if (auto self = self_weak.lock())
+                self->_tryAdd(device, generation, tries + 1);
+        }, wait);
+        return;
     } catch (std::exception& e) {
         logPrintf(WARN, "Error adding device %s: %s", device.c_str(), e.what());
     }
+
+    /* Added (or not a device to add): later retries of this add stop. */
+    std::lock_guard<std::mutex> lock(_pending_lock);
+    auto it = _pending.find(device);
+    if (it != _pending.end() && it->second == generation)
+        _pending.erase(it);
 }
 
 void DeviceMonitor::_removeHandler(const std::string& device) {
+    {
+        std::lock_guard<std::mutex> lock(_pending_lock);
+        _pending.erase(device);
+    }
+
+    /* Wait for an add of this node in progress, so it can't add the device
+     * after it's removed. */
+    auto node_lock = _nodeLock(device);
+    std::lock_guard<std::mutex> node_guard(*node_lock);
+
     try {
         removeDevice(device);
     } catch (std::exception& e) {
