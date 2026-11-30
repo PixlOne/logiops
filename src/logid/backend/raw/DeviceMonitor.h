@@ -20,9 +20,11 @@
 #define LOGID_BACKEND_RAW_DEVICEMONITOR_H
 
 #include <string>
+#include <map>
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include <cstdint>
 
 extern "C"
 {
@@ -33,8 +35,13 @@ struct udev_monitor;
 namespace logid::backend::raw {
     class IOMonitor;
 
+    /* A device that isn't ready is retried with exponential backoff, from
+     * ready_backoff ms up to max_ready_backoff ms, until it is added or
+     * removed: a Bluetooth device can take a while after connecting to answer
+     * HID++. It is reported once after max_tries tries. */
     static constexpr int max_tries = 5;
     static constexpr int ready_backoff = 500;
+    static constexpr int max_ready_backoff = 16000;
 
     template<typename T>
     class _deviceMonitorWrapper : public T {
@@ -83,9 +90,25 @@ namespace logid::backend::raw {
         }
 
     private:
-        void _addHandler(const std::string& device, int tries = 0);
+        void _addHandler(const std::string& device);
+
+        void _tryAdd(const std::string& device, uint64_t generation, int tries);
+
+        [[nodiscard]] bool _isCurrent(const std::string& device, uint64_t generation);
 
         void _removeHandler(const std::string& device);
+
+        /* Adds of each node run one at a time, so enumeration racing a udev
+         * add of the same node doesn't run two HID++ handshakes on it at once
+         * (each may take the other's responses) or add the device twice. */
+        std::shared_ptr<std::mutex> _nodeLock(const std::string& device);
+
+        /* The latest add of each node not yet added or removed. An attempt
+         * stops retrying once a newer add or a remove supersedes it. */
+        std::mutex _pending_lock;
+        std::map<std::string, uint64_t> _pending;
+        std::map<std::string, std::shared_ptr<std::mutex>> _node_locks;
+        uint64_t _next_generation = 0;
 
         std::shared_ptr<IOMonitor> _io_monitor;
 

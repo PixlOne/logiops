@@ -64,6 +64,15 @@ void DeviceManager::addDevice(std::string path) {
     bool defaultExists = true;
     bool isReceiver = false;
 
+    /* Enumeration and a udev add can both report the same node. */
+    {
+        std::lock_guard<std::mutex> lock(_map_lock);
+        if (_devices.count(path) || _receivers.count(path)) {
+            logPrintf(DEBUG, "%s: Already added, ignoring.", path.c_str());
+            return;
+        }
+    }
+
     // Check if device is ignored before continuing
     {
         auto raw_dev = raw::RawDevice::make(path, self<DeviceManager>().lock());
